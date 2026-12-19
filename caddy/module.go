@@ -2,6 +2,7 @@ package caddycache
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
 	"net/http"
@@ -31,6 +32,7 @@ func init() {
 type Handler struct {
 	Upstream          string          `json:"upstream,omitempty"`
 	CacheDir          string          `json:"cache_dir,omitempty"`
+	ForwardQuery      bool            `json:"forward_query,omitempty"`
 	Key               string          `json:"key,omitempty"`
 	Headers           http.Header     `json:"headers,omitempty"`
 	CachePollInterval *caddy.Duration `json:"cache_poll_interval,omitempty"`
@@ -91,7 +93,15 @@ func (h *Handler) provision(ctx context.Context) error {
 			}
 			return u.String(), nil
 		}
-		src = httpsource.New(http.DefaultClient, func(_ context.Context, key string) (string, error) {
+		src = httpsource.New(http.DefaultClient, func(ctx context.Context, key string) (string, error) {
+			u, _ := ctx.Value(forwardURLKey{}).(*url.URL)
+			if u != nil && u.RawQuery != "" {
+				resolved, err := url.Parse(key)
+				if err != nil {
+					return "", err
+				}
+				return upstreamURL(resolved, u), nil
+			}
 			return key, nil
 		})
 	} else {
@@ -99,10 +109,14 @@ func (h *Handler) provision(ctx context.Context) error {
 		if err != nil {
 			return err
 		}
-		src = httpsource.New(http.DefaultClient, func(_ context.Context, key string) (string, error) {
+		src = httpsource.New(http.DefaultClient, func(ctx context.Context, key string) (string, error) {
+			u, _ := ctx.Value(forwardURLKey{}).(*url.URL)
+			if u != nil {
+				key = u.EscapedPath()
+			}
 			parts := strings.Split(strings.Trim(key, "/"), "/")
 			resolved := base.JoinPath(parts...)
-			return resolved.String(), nil
+			return upstreamURL(resolved, u), nil
 		})
 	}
 	if h.Headers != nil {
@@ -177,7 +191,38 @@ func (h *Handler) provision(ctx context.Context) error {
 	if h.Key != "" {
 		h.handler.CacheKey = newCacheKeyFunc(h.Key)
 	}
+	if h.ForwardQuery {
+		h.handler.CacheKey = queryCacheKey(h.handler.CacheKey)
+	}
 	return nil
+}
+
+type forwardURLKey struct{}
+
+// Append without parsing so repeated names, ordering and escapes survive.
+func upstreamURL(resolved, incoming *url.URL) string {
+	if incoming != nil && incoming.RawQuery != "" {
+		if resolved.RawQuery != "" {
+			resolved.RawQuery += "&"
+		}
+		resolved.RawQuery += incoming.RawQuery
+	}
+	return resolved.String()
+}
+
+func queryCacheKey(base proxy.KeyFunc) proxy.KeyFunc {
+	if base == nil {
+		base = proxy.PathKey
+	}
+	return func(r *http.Request) (string, error) {
+		key, err := base(r)
+		if err != nil || r.URL.RawQuery == "" {
+			return key, err
+		}
+		// Frame the key by length and keep credentials out of cache metadata.
+		sum := sha256.Sum256([]byte(strconv.Itoa(len(key)) + ":" + key + r.URL.RawQuery))
+		return fmt.Sprintf("query:%x", sum), nil
+	}
 }
 
 func parseUpstreamURL(raw string) (*url.URL, error) {
@@ -225,6 +270,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request, next caddyht
 	if h.handler == nil {
 		return errors.New("varc: handler is not provisioned")
 	}
+	if h.ForwardQuery {
+		r = r.WithContext(context.WithValue(r.Context(), forwardURLKey{}, r.URL))
+	}
 	h.handler.ServeHTTP(w, r)
 	return nil
 }
@@ -260,6 +308,7 @@ func normalizeCacheKeyTemplate(template string) string {
 //	varc <upstream> {
 //	    cache_dir <path>
 //	    key <template>
+//	    forward_query [true|false]
 //	    max_size <bytes|KiB|MiB|GiB|TiB>
 //	    min_free_space <bytes|KiB|MiB|GiB|TiB>
 //	    max_age <duration>
@@ -291,6 +340,15 @@ func (h *Handler) UnmarshalCaddyfile(d *caddyfile.Dispenser) error {
 					return err
 				}
 				h.CacheDir = value
+			case "forward_query":
+				h.ForwardQuery = true
+				if d.NextArg() {
+					value, err := strconv.ParseBool(d.Val())
+					if err != nil || d.NextArg() {
+						return d.ArgErr()
+					}
+					h.ForwardQuery = value
+				}
 			case "key":
 				value, err := oneArg(d)
 				if err != nil {

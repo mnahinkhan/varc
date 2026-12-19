@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -13,6 +14,8 @@ import (
 	"github.com/caddyserver/caddy/v2"
 	"github.com/caddyserver/caddy/v2/caddyconfig/caddyfile"
 	"github.com/caddyserver/caddy/v2/modules/caddyhttp"
+
+	"github.com/tgdrive/varc/proxy"
 )
 
 func TestModuleID(t *testing.T) {
@@ -300,5 +303,150 @@ func TestProvisionServeAndCleanup(t *testing.T) {
 	}
 	if err := h.Cleanup(); err != nil {
 		t.Fatalf("second cleanup: %v", err)
+	}
+}
+
+func TestForwardQueryConfig(t *testing.T) {
+	for _, tc := range []struct {
+		option string
+		want   bool
+	}{
+		{"", false}, {"forward_query", true}, {"forward_query true", true}, {"forward_query false", false},
+	} {
+		var h Handler
+		if err := h.UnmarshalCaddyfile(caddyfile.NewTestDispenser("varc http://origin {\n" + tc.option + "\n}")); err != nil || h.ForwardQuery != tc.want {
+			t.Errorf("%q: forward_query = %v, err = %v", tc.option, h.ForwardQuery, err)
+		}
+	}
+}
+
+func TestQueryCacheKey(t *testing.T) {
+	for _, base := range []proxy.KeyFunc{nil, newCacheKeyFunc("{uri}")} {
+		key := queryCacheKey(base)
+		seen := map[string]bool{}
+		for _, suffix := range []string{"", "?token=secret&a=1", "?a=1&token=secret", "?token=secret&a=%31"} {
+			got, err := key(httptest.NewRequest("GET", "/movie"+suffix, nil))
+			if err != nil || seen[got] || strings.Contains(got, "secret") {
+				t.Fatalf("invalid query key, err = %v", err)
+			}
+			seen[got] = true
+		}
+	}
+}
+
+func TestForwardQuery(t *testing.T) {
+	const query = "static=true&id=a%2Fb&id=x+y&empty=&v=%26%3D%25"
+	for _, tc := range []struct {
+		name    string
+		enabled bool
+		key     string
+		dynamic bool
+	}{
+		{"disabled", false, "", false}, {"default", true, "", false}, {"custom", true, "tenant", false}, {"dynamic", true, "", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var heads, gets atomic.Int64
+			origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.URL.EscapedPath() != "/base/movie%20one.bin" {
+					t.Errorf("path = %s", r.URL.EscapedPath())
+				}
+				data := "aaaa"
+				switch r.URL.RawQuery {
+				case "fixed=1":
+				case "fixed=1&" + query:
+					data = "bbbb"
+				case "fixed=1&" + query + "&id=c":
+					data = "cccc"
+				default:
+					t.Error("unexpected raw query")
+				}
+				if r.Method == "HEAD" {
+					heads.Add(1)
+				} else {
+					gets.Add(1)
+					if r.Method != "GET" || r.Header.Get("Range") == "" {
+						t.Error("expected ranged GET")
+					}
+				}
+				http.ServeContent(w, r, "movie.bin", time.Unix(1, 0), strings.NewReader(data))
+			}))
+			defer origin.Close()
+			upstream := origin.URL + "/base"
+			if tc.dynamic {
+				upstream += "/movie%20{http.request.header.Name}.bin"
+			}
+			h := Handler{Upstream: upstream + "?fixed=1", ForwardQuery: tc.enabled, Key: tc.key, CacheDir: t.TempDir()}
+			if err := h.provision(context.Background()); err != nil {
+				t.Fatal(err)
+			}
+			defer h.Cleanup()
+			for i, q := range []string{"", query, query + "&id=c", query} {
+				req := httptest.NewRequest("GET", "/movie%20one.bin", nil)
+				req.URL.RawQuery = q
+				req.Header.Set("Name", "one")
+				req.Header.Set("Range", "bytes=0-1")
+				rr := httptest.NewRecorder()
+				if err := h.ServeHTTP(rr, req, nil); err != nil {
+					t.Fatal(err)
+				}
+				want := "aa"
+				if tc.enabled {
+					want = []string{"aa", "bb", "cc", "bb"}[i]
+				}
+				if rr.Code != 206 || rr.Body.String() != want {
+					t.Fatalf("request %d: got %d %q, want %q", i, rr.Code, rr.Body.String(), want)
+				}
+			}
+			want := int64(1)
+			if tc.enabled {
+				want = 3
+			}
+			if heads.Load() != 4 || gets.Load() != want {
+				t.Fatalf("HEAD=%d GET=%d, want 4 and %d", heads.Load(), gets.Load(), want)
+			}
+		})
+	}
+}
+
+func TestForwardQueryReadAhead(t *testing.T) {
+	const query = "static=true&source=a%2Fb&source=c"
+	prefetched := make(chan struct{}, 1)
+	origin := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.RawQuery != query || r.URL.EscapedPath() != "/movie%3F%25.bin" {
+			t.Error("unexpected upstream URL")
+		}
+		if r.Method == "HEAD" {
+			w.WriteHeader(http.StatusMethodNotAllowed)
+			return
+		}
+		if r.Header.Get("Range") == "bytes=4-7" {
+			select {
+			case prefetched <- struct{}{}:
+			default:
+			}
+		}
+		http.ServeContent(w, r, "movie.bin", time.Unix(1, 0), strings.NewReader("abcdefgh"))
+	}))
+	defer origin.Close()
+	chunk, streams := int64(4), 1
+	grace := caddy.Duration(10 * time.Second)
+	h := Handler{Upstream: origin.URL, ForwardQuery: true, CacheDir: t.TempDir(), ChunkSize: &chunk, ChunkSizeLimit: &chunk, ChunkStreams: &streams, ReadAhead: &chunk, HandleCaching: &grace}
+	if err := h.provision(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	defer h.Cleanup()
+	req := httptest.NewRequest("GET", "/movie%3F%25.bin?"+query, nil)
+	req.Header.Set("Range", "bytes=0-3")
+	rr := httptest.NewRecorder()
+	if err := h.ServeHTTP(rr, req, nil); err != nil {
+		t.Fatal(err)
+	}
+	if rr.Code != 206 || rr.Body.String() != "abcd" {
+		t.Fatalf("got %d %q", rr.Code, rr.Body.String())
+	}
+	select {
+	case <-prefetched:
+	case <-time.After(5 * time.Second):
+		t.Fatal("missing read-ahead range")
 	}
 }

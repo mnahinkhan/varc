@@ -180,7 +180,23 @@ varc https://origin.example/files {
 }
 ```
 
-The directive is ordered before `reverse_proxy`. GET and HEAD requests are served terminally through the cache; misses produce ranged reads against the configured upstream. If `key` is omitted, the cache key is the cleaned request path without its leading slash, exactly as before; host, query, and headers do not vary the default key. A configured `key` is expanded per request and changes cache identity only—the origin object path remains the normal cleaned request path. `{host}` and `{uri}` are convenience aliases for Caddy's `{http.request.host}` and `{http.request.uri}` placeholders; `{uri}` includes the query string. Full Caddy request placeholders such as `{http.request.header.X-Tenant}` are also supported. Incoming ordinary request headers are still forwarded upstream. Other HTTP methods continue to the next Caddy handler.
+The directive is ordered before `reverse_proxy`. GET and HEAD requests are served terminally through the cache; misses produce ranged reads against the configured upstream. By default, the cache key is the cleaned request path without its leading slash. Host, query, and headers do not vary it. A configured `key` is expanded per request and changes cache identity only—the origin object path remains the normal cleaned request path. `{host}` and `{uri}` are convenience aliases for Caddy's `{http.request.host}` and `{http.request.uri}` placeholders; `{uri}` includes the query string. Full Caddy request placeholders such as `{http.request.header.X-Tenant}` are also supported. Incoming ordinary request headers are still forwarded upstream. Other HTTP methods continue to the next Caddy handler.
+
+### Forwarding query parameters
+
+By default, VARC leaves the client query out of upstream requests, even when `key` includes `{uri}`. For a Jellyfin streaming endpoint that needs `?static=true&MediaSourceId=abc`, enable forwarding on the trusted origin.
+
+```caddyfile
+varc http://jellyfin:8096 {
+    cache_dir /var/cache/varc
+    forward_query
+    read_ahead 16MiB
+}
+```
+
+Use `forward_query false` to disable it or set `"forward_query": true` in JSON to enable it. VARC appends the original query after any parameters already in the upstream URL for HEAD, ranged GET, and background reads. It preserves repeated names, order, and encoding. Avoid including the same query in an upstream template.
+
+With forwarding enabled, VARC hashes the base cache key and nonempty raw query together, even with a custom `key`. Different parameter orders, encodings, or tokens create separate entries. Requests without a query keep their existing keys. Query strings can contain credentials. Configure Caddy and origin access logs to redact sensitive values.
 
 The Caddy adapter provisions one cache instance for a config load and closes it during Caddy cleanup/reload.
 
